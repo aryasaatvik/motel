@@ -97,6 +97,11 @@ Motel keeps everything in a machine-global local SQLite database at
 `${XDG_STATE_HOME:-~/.local/state}/motel/telemetry.sqlite`. One managed
 daemon is shared across local projects. No Docker, no cloud account.
 
+That XDG default describes a standalone `motel` process. The installed macOS
+LaunchAgent pins its service directory to `~/.local/state/motel`: it sets
+`MOTEL_RUNTIME_DIR` to that path itself, so `XDG_STATE_HOME` does not move an
+installed service's database, log, or lock.
+
 The store retains seven days of telemetry by default and targets a 1 GB
 active-data ceiling using bounded background batches. Recent data is preserved while
 the oldest completed traces and logs are removed first. Configure the policy
@@ -141,7 +146,7 @@ Integer settings treat blank, non-numeric, and non-positive values as unset.
 | `MOTEL_OTEL_ENABLED` | `false` | Export motel's own traces and logs from the TUI and CLI. Blank, `0`, `false`, `no`, and `off` stay off; any other value turns it on. |
 | `MOTEL_OTEL_EXPORTER_URL` | base URL + `/v1/traces` | Where that self-export posts spans. |
 | `MOTEL_OTEL_LOGS_EXPORTER_URL` | base URL + `/v1/logs` | Where that self-export posts logs. |
-| `MOTEL_RUNTIME_DIR` | `${XDG_STATE_HOME:-~/.local/state}/motel` | State directory: default database, daemon log, lock, and instance registry. |
+| `MOTEL_RUNTIME_DIR` | `${XDG_STATE_HOME:-~/.local/state}/motel` | State directory: default database, daemon log, lock, and instance registry. The installed macOS LaunchAgent sets this to `~/.local/state/motel` instead of inheriting `XDG_STATE_HOME`. |
 | `MOTEL_OTEL_DB_PATH` | `$MOTEL_RUNTIME_DIR/telemetry.sqlite` | SQLite file. One shared database per machine unless this is set. |
 | `MOTEL_URL` | unset | Base URL for the MCP client. When set, discovery uses it instead of the instance registry. |
 | `MOTEL_OTEL_TRACE_LOOKBACK_MINUTES` | `1440` | Age window, in minutes, for service discovery and for store queries that omit a lookback. HTTP list and search routes send their own `lookback` (default 60 minutes, maximum 1440). |
@@ -167,7 +172,8 @@ GET /api/health                              liveness check
 GET /api/services                            services reporting telemetry
 GET /api/traces?service=<service>            recent traces for a service
 GET /api/traces/<trace-id>                   full trace tree
-GET /api/spans/<span-id>                     single span + logs
+GET /api/spans/<span-id>                     single span
+GET /api/spans/<span-id>/logs                logs correlated with one span
 GET /api/logs?service=<service>              recent logs
 GET /api/traces/search?...                   structured trace search
 GET /api/logs/search?...                     structured log search

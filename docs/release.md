@@ -35,12 +35,17 @@ Review and merge that pull request before publishing.
 
 ## Publish
 
-After the version pull request is merged, the `publish.yml` workflow runs from the clean merged
-`dev` branch. It installs dependencies, runs the complete release checks, and then runs:
+`publish.yml` triggers on every push to `dev`, not only on a version change. Each run installs
+dependencies and runs the release checks followed by Tegami:
 
 ```sh
 bun run release:check && bun run tegami ci
 ```
+
+The normal release is the run caused by merging the version pull request: its `tegami ci` step
+publishes the version that pull request prepared. A run caused by another push executes the same
+checks and `tegami ci`; read that run's log and the Tegami publish state instead of assuming it
+published nothing.
 
 The workflow grants GitHub's OIDC token to npm and has no `NPM_TOKEN` secret. Tegami uses npm to
 publish the package, creates and pushes the `v<version>` Git tag, and creates the matching GitHub

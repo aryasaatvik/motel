@@ -27,14 +27,16 @@
 - Print Effect setup instructions: `bun run instructions`
 - Build the web UI: `bun run web:build`
 - Dev the web UI (with hot reload): `bun run web:dev`
-- Typecheck: `bun run typecheck`
+- Typecheck the root package: `bun run typecheck` (`tsconfig.json` covers `src/` only)
+- Typecheck the web UI: `bun run web:typecheck` (`web/tsconfig.json`)
+- Full release gate: `bun run release:check` (root and web typechecks, Effect LSP diagnostics, tests, `bun run release:validate`)
 - Effect LSP diagnostics over the whole project: `bunx effect-language-service diagnostics --project tsconfig.json --format text`
 - Effect LSP interactive setup wizard: `bunx effect-language-service setup`
 
 ## Release Strategy
 - npm package: `@aryasaatvik/motel`
 - Releases are run by the default `dev` branch GitHub Action with Tegami and npm trusted publishing; local sessions only prepare or verify releases.
-- Tags are versioned as `vX.Y.Z` (`git tag --sort=-version:refname` shows `v0.2.4`, `v0.2.3`, ...)
+- Tags are versioned as `vX.Y.Z`; list them with `git tag --sort=-version:refname`.
 - Add user-facing release notes under `.tegami/` and commit them with the implementation they describe.
 - `bun run version:packages` consumes pending entries, updates the package version and changelog, writes the publish lock, and opens or updates `tegami/version-packages` against `dev`.
 - After the version pull request is merged, the `publish.yml` workflow runs the release checks, then `tegami ci` publishes through npm OIDC, pushes the matching `v<version>` tag, and creates the GitHub Release.
@@ -46,7 +48,11 @@
 The repo is wired up with `@effect/language-service` as a `tsconfig.json` `plugins` entry. Editors that pick up the TypeScript workspace plugin (Zed, VSCode, Cursor, NVim via vtsls) will surface Effect-specific diagnostics, quick fixes, and refactors inline. In Zed this requires selecting the workspace TypeScript version — it does so automatically when `node_modules/typescript` is present.
 
 ## Verification
-- The built-in verification step is `bun run typecheck`.
+- `bun run typecheck` typechecks the root package only. `web/` has its own `web/tsconfig.json`, so
+  UI changes also need `bun run web:typecheck`.
+- `bun run release:check` is the full gate: root and web typechecks, Effect LSP diagnostics, the
+  test suite, and `bun run release:validate`. Use it for release work; use the narrower commands for
+  focused iteration.
 - For runtime verification, start the TUI or server once, then query `http://127.0.0.1:27686/api/services`, `http://127.0.0.1:27686/api/spans/<span-id>`, `http://127.0.0.1:27686/openapi.json`, and `motel logs motel-otel-tui`.
 - For span-centric debugging, use `http://127.0.0.1:27686/api/spans/search?...`, `http://127.0.0.1:27686/api/spans/<span-id>/logs`, and `http://127.0.0.1:27686/api/traces/<trace-id>/spans`.
 
@@ -106,14 +112,15 @@ The repo is wired up with `@effect/language-service` as a `tsconfig.json` `plugi
 - The server in `src/localServer.ts` serves `web/dist/` as static files with SPA fallback for non-API routes.
 
 ## Tests
-- `bun run test` runs the suite. Three kinds of tests live in the repo:
-  - `src/telemetry.test.ts` exercises the SQLite TelemetryStore with
-    OTLP payloads end-to-end.
-  - `src/ui/waterfallNav.test.ts` unit-tests the pure collapse/expand
-    resolver (no UI).
-  - `src/ui/*.repro.test.ts` drive the real TUI under `tuistory` to
-    reproduce regressions, using deterministic traces seeded into SQLite
-    by child processes. They become no-op passes when `tuistory` is absent.
+- `bun run test` runs the suite. The boundaries worth knowing:
+  - End-to-end store and protocol: OTLP payloads ingested into SQLite and queried back.
+  - Pure logic: waterfall navigation, filtering, cached loading, HTTP parameter policy, and
+    LaunchAgent spec generation.
+  - Runtime and lifecycle contracts: query scheduling, retention, startup readiness, daemon and
+    LaunchAgent management, HTTP routes, and the CLI command tree.
+  - `src/ui/*.repro.test.ts` drive the real TUI under `tuistory` to reproduce regressions, using
+    deterministic traces seeded into SQLite by child processes. They become no-op passes when
+    `tuistory` is absent, so a green run there does not prove the TUI paths ran.
 
 ## Effect Observability Guidance
 - Inspect the target repo’s existing Effect runtime and observability wiring before adding anything new.
