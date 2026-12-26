@@ -381,6 +381,17 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 		}
 		throw new LaunchAgentError("Motel LaunchAgent did not become ingest-ready within 30 seconds.")
 	}
+	/** Health answers before the store has opened, and a long write can hold exports back: neither is a reason to give up at once. */
+	const waitForIngest = async (serving: DaemonStatus) => {
+		const deadline = Date.now() + 30_000
+		let health = serving
+		while (!await operations.probeDaemonIngest()) {
+			if (health.readiness?.state === "failed") throw new LaunchAgentError(`Motel (PID ${health.pid}) can no longer accept telemetry. Its process was preserved; run \`motel restart\` to replace it.`)
+			if (Date.now() > deadline) throw new LaunchAgentError(`Motel (PID ${health.pid}) is too busy to accept telemetry. Its process was preserved; try again.`)
+			await Bun.sleep(100)
+			health = await operations.getDaemonStatus()
+		}
+	}
 	const readyStatus = async () => {
 		await waitForReady()
 		return Effect.runPromise(status)
@@ -432,7 +443,13 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 			if (comparison.kind === "divergent" && inspection.kind !== "missing" && !replace) throw new LaunchAgentError(`Existing service plist diverges in ${comparison.fields.join(", ")}. Re-run with --replace to replace it.`)
 			const manager = requireKnownLaunchctlState(launchctlState(await optional(operations, "launchctl", ["print", spec.target])))
 			if (comparison.kind === "equivalent") {
-				if (manager === "loaded") return Effect.runPromise(status)
+				if (manager === "loaded") {
+					const current = await Effect.runPromise(status)
+					if (current.running && current.health.managed && current.health.instanceId !== LAUNCH_AGENT_INSTANCE_ID) {
+						throw new LaunchAgentError(`The Motel service is loaded, but another daemon (PID ${current.health.pid}) serves its port. Run \`motel restart\` to hand the port over.`)
+					}
+					return current
+				}
 				await requireExecutables()
 				await clearPort()
 				await required(operations, "launchctl", ["bootstrap", spec.domain, spec.plistPath])
@@ -460,7 +477,7 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 			// alive. Drift in the definition or a stall is for `restart` or `service install`.
 			const health = await operations.getDaemonStatus()
 			if (health.running && health.managed) {
-				if (!await operations.probeDaemonIngest()) throw new LaunchAgentError(`Motel (PID ${health.pid}) answers but does not accept telemetry. Its process was preserved; run \`motel restart\` to replace it.`)
+				await waitForIngest(health)
 				return Effect.runPromise(status)
 			}
 			if (health.unresponsive) throw new LaunchAgentError(health.reason ?? "Motel is not answering. Its process was preserved.")

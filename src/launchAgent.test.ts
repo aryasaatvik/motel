@@ -384,10 +384,26 @@ describe("LaunchAgent lifecycle", () => {
 		}
 	})
 
-	test("starting reports a server that rejects telemetry without touching it", async () => {
-		const harness = makeHarness({ installed: true, launchctlPrintExitCode: 0, readyAfter: 1 })
-		await expect(Effect.runPromise(harness.manager.start)).rejects.toThrow("does not accept telemetry")
-		expect(harness.calls).toEqual([["launchctl", "print", spec.target]])
+	test("starting waits for a busy server and reports a broken one, touching neither", async () => {
+		const busy = makeHarness({ installed: true, launchctlPrintExitCode: 0, readyAfter: 2 })
+		expect((await Effect.runPromise(busy.manager.start)).running).toBe(true)
+		expect(busy.probeCalls).toBe(3)
+
+		const broken = makeHarness({
+			installed: true,
+			launchctlPrintExitCode: 0,
+			readyAfter: Infinity,
+			health: daemonStatus({ readiness: { state: "failed", outstandingRequests: 0, outstandingBytes: 0, oldestRequestAgeMs: 0, lastCommitAt: null, committedRecords: 0, maintenance: null, checkpoint: null } }),
+		})
+		await expect(Effect.runPromise(broken.manager.start)).rejects.toThrow("motel restart")
+		for (const { calls } of [busy, broken]) {
+			expect(calls.filter(([command, action]) => command === "launchctl" && action !== "print")).toEqual([])
+		}
+	})
+
+	test("does not call a loaded service installed while a detached daemon serves its port", async () => {
+		const harness = makeHarness({ installed: true, launchctlPrintExitCode: 0, health: detachedStatus })
+		await expect(Effect.runPromise(harness.manager.install(false))).rejects.toThrow("motel restart")
 	})
 
 	test("starting leaves a live server alone, even when its installed definition has drifted", async () => {
