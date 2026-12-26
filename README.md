@@ -72,6 +72,13 @@ writing or loading the LaunchAgent. Re-running it leaves an equivalent loaded
 service unchanged and loads an equivalent definition that is currently
 unloaded.
 
+The service runs as an `Interactive` launchd job, because applications wait for
+its answers. A service installed by an earlier version is a `Background` job,
+which macOS throttles until exports stall on a busy Mac. `motel service status`
+reports it as `ProcessType` drift. `motel start` keeps using that server while
+it is running, but `motel stop` and `motel restart` refuse until you run
+`motel service install --replace`, which restarts it once.
+
 Retention settings (the `MOTEL_OTEL_RETENTION_*` and
 `MOTEL_OTEL_MAX_DB_SIZE_MB` variables) set in the install environment are
 written into the LaunchAgent. A replacement keeps installed retention values
@@ -222,7 +229,8 @@ include a held reader, and report request latency percentiles, failures, and dat
 They never benchmark the shared machine-global database.
 
 Concurrent starts publish a complete shared lock atomically. Ensure operations preserve a live
-daemon when ingestion is slow; explicit operator recovery remains available through `motel restart`.
+daemon when ingestion is slow or its HTTP server is not answering; explicit operator recovery remains
+available through `motel restart`.
 An unreadable lock or interrupted stale-lock recovery fails closed and reports its path for inspection.
 When maintenance operations overlap, readiness shows the oldest active operation before a completed one.
 

@@ -19,7 +19,7 @@ export type LaunchAgentSpec = {
 	readonly environment: Readonly<Record<string, string>>
 	readonly runAtLoad: true
 	readonly keepAlive: true
-	readonly processType: "Background"
+	readonly processType: "Interactive"
 }
 
 type PlistObject = Readonly<Record<string, unknown>>
@@ -50,6 +50,8 @@ export type LaunchAgentOperations = {
 	readonly unlink: (file: string) => Promise<void>
 	readonly run: (command: string, args: readonly string[]) => Promise<CommandResult>
 	readonly getDaemonStatus: () => Promise<DaemonStatus>
+	/** Stops the verified managed daemon that serves this service's port and database. */
+	readonly stopDetachedDaemon: () => Promise<unknown>
 	readonly probeDaemonIngest: () => Promise<boolean>
 	readonly version: string
 }
@@ -117,7 +119,9 @@ export const buildLaunchAgentSpec = (options: { readonly home?: string; readonly
 		},
 		runAtLoad: true,
 		keepAlive: true,
-		processType: "Background",
+		// Other processes wait for this server: a `Background` job is throttled to
+		// the lowest CPU and disk priority, and a busy Mac then stalls every export.
+		processType: "Interactive",
 	}
 }
 
@@ -232,8 +236,14 @@ export const compareLaunchAgent = (inspection: LaunchAgentInspection, spec: Laun
 	return fields.length === 0 ? { kind: "equivalent" } : { kind: "divergent", fields }
 }
 
-const defaultOperations = (): LaunchAgentOperations => {
-	const daemon = createDaemonManager()
+const defaultOperations = (spec: LaunchAgentSpec): LaunchAgentOperations => {
+	// The service's own server, whatever isolated one the caller's environment selects.
+	const daemon = createDaemonManager({
+		runtimeDir: spec.environment.MOTEL_RUNTIME_DIR,
+		databasePath: spec.environment.MOTEL_OTEL_DB_PATH,
+		host: spec.environment.MOTEL_OTEL_HOST,
+		port: Number(spec.environment.MOTEL_OTEL_PORT),
+	})
 	const probeDaemonIngest = async () => {
 		try {
 			const post = (path: string) => fetch(`http://127.0.0.1:27686${path}`, {
@@ -261,6 +271,7 @@ const defaultOperations = (): LaunchAgentOperations => {
 			return { exitCode, stdout, stderr }
 		},
 		getDaemonStatus: () => Effect.runPromise(daemon.getStatus),
+		stopDetachedDaemon: () => Effect.runPromise(daemon.stop),
 		probeDaemonIngest,
 		version: MOTEL_VERSION,
 		platform: process.platform,
@@ -344,8 +355,10 @@ export type LaunchAgentManager = {
 	readonly restart: Effect.Effect<LaunchAgentStatus, LaunchAgentError>
 }
 
-export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied?: Partial<LaunchAgentOperations>): LaunchAgentManager => {
-	const operations = { ...defaultOperations(), ...supplied }
+export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied?: LaunchAgentOperations): LaunchAgentManager => {
+	// Never merged over the defaults: an operation missing from a test double must fail,
+	// not act on this machine's shared service.
+	const operations = supplied ?? defaultOperations(spec)
 	const available = operations.platform === "darwin"
 	const macOnly = <A>(effect: Effect.Effect<A, LaunchAgentError>) =>
 		available ? effect : Effect.fail(new LaunchAgentError("Motel service management is available only on macOS LaunchAgent hosts."))
@@ -362,10 +375,22 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 		const deadline = Date.now() + 30_000
 		while (Date.now() < deadline) {
 			const health = await operations.getDaemonStatus()
-			if (health.running && health.managed && await operations.probeDaemonIngest()) return health
+			// Another server on the port would leave launchd's own restarting forever behind it.
+			if (health.running && health.managed && health.instanceId === LAUNCH_AGENT_INSTANCE_ID && await operations.probeDaemonIngest()) return health
 			await Bun.sleep(100)
 		}
 		throw new LaunchAgentError("Motel LaunchAgent did not become ingest-ready within 30 seconds.")
+	}
+	/** Health answers before the store has opened, and a long write can hold exports back: neither is a reason to give up at once. */
+	const waitForIngest = async (serving: DaemonStatus) => {
+		const deadline = Date.now() + 30_000
+		let health = serving
+		while (!await operations.probeDaemonIngest()) {
+			if (health.readiness?.state === "failed") throw new LaunchAgentError(`Motel (PID ${health.pid}) can no longer accept telemetry. Its process was preserved; run \`motel restart\` to replace it.`)
+			if (Date.now() > deadline) throw new LaunchAgentError(`Motel (PID ${health.pid}) is too busy to accept telemetry. Its process was preserved; try again.`)
+			await Bun.sleep(100)
+			health = await operations.getDaemonStatus()
+		}
 	}
 	const readyStatus = async () => {
 		await waitForReady()
@@ -391,6 +416,23 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 		},
 		catch: (error) => error instanceof LaunchAgentError ? error : new LaunchAgentError(error instanceof Error ? error.message : String(error)),
 	})
+	/** The listener is exclusive, so a job started beside another server could never bind. Call only while no job is loaded. */
+	const clearPort = async () => {
+		const health = await operations.getDaemonStatus()
+		if (health.running && health.managed) await operations.stopDetachedDaemon()
+		else if (health.unresponsive || health.service !== null) {
+			throw new LaunchAgentError(`Cannot start the Motel service while another server holds its port. ${health.reason ?? `Stop PID ${health.pid} first.`}`)
+		}
+	}
+	/** `bootout` can return while the server is still finishing its writes, and launchd refuses to load the job again until it exits. */
+	const bootout = async () => {
+		await required(operations, "launchctl", ["bootout", spec.target])
+		const deadline = Date.now() + 30_000
+		while (launchctlState(await optional(operations, "launchctl", ["print", spec.target])) !== "not-loaded") {
+			if (Date.now() > deadline) throw new LaunchAgentError("Motel's LaunchAgent job did not exit within 30 seconds of being booted out. Run the command again.")
+			await Bun.sleep(100)
+		}
+	}
 	const install = (replace: boolean) => Effect.tryPromise({
 		try: async () => {
 			requireValidRetention(spec)
@@ -401,8 +443,15 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 			if (comparison.kind === "divergent" && inspection.kind !== "missing" && !replace) throw new LaunchAgentError(`Existing service plist diverges in ${comparison.fields.join(", ")}. Re-run with --replace to replace it.`)
 			const manager = requireKnownLaunchctlState(launchctlState(await optional(operations, "launchctl", ["print", spec.target])))
 			if (comparison.kind === "equivalent") {
-				if (manager === "loaded") return Effect.runPromise(status)
+				if (manager === "loaded") {
+					const current = await Effect.runPromise(status)
+					if (current.running && current.health.managed && current.health.instanceId !== LAUNCH_AGENT_INSTANCE_ID) {
+						throw new LaunchAgentError(`The Motel service is loaded, but another daemon (PID ${current.health.pid}) serves its port. Run \`motel restart\` to hand the port over.`)
+					}
+					return current
+				}
 				await requireExecutables()
+				await clearPort()
 				await required(operations, "launchctl", ["bootstrap", spec.domain, spec.plistPath])
 				await required(operations, "launchctl", ["enable", spec.target])
 				await required(operations, "launchctl", ["kickstart", "-k", spec.target])
@@ -410,7 +459,8 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 			}
 			await requireExecutables()
 			if (manager === "loaded" && !replace) throw new LaunchAgentError("Motel has a loaded LaunchAgent job that does not match the requested install state. Re-run with --replace to boot it out before installing.")
-			if (manager === "loaded") await required(operations, "launchctl", ["bootout", spec.target])
+			if (manager === "loaded") await bootout()
+			await clearPort()
 			await operations.mkdir(spec.workingDirectory)
 			await writeAtomically(operations, target)
 			await required(operations, "launchctl", ["bootstrap", spec.domain, spec.plistPath])
@@ -422,11 +472,20 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 	})
 	const start = Effect.tryPromise({
 		try: async () => {
+			const manager = requireKnownLaunchctlState(launchctlState(await optional(operations, "launchctl", ["print", spec.target])))
+			// Other projects export to this server, so starting never replaces one that is
+			// alive. Drift in the definition or a stall is for `restart` or `service install`.
+			const health = await operations.getDaemonStatus()
+			if (health.running && health.managed) {
+				await waitForIngest(health)
+				return Effect.runPromise(status)
+			}
+			if (health.unresponsive) throw new LaunchAgentError(health.reason ?? "Motel is not answering. Its process was preserved.")
 			const inspection = await readInspection(operations, spec)
 			if (compareLaunchAgent(inspection, spec).kind !== "equivalent") throw new LaunchAgentError("Cannot start an absent, malformed, or divergent Motel service.")
-			const manager = requireKnownLaunchctlState(launchctlState(await optional(operations, "launchctl", ["print", spec.target])))
 			if (manager === "not-loaded") await required(operations, "launchctl", ["bootstrap", spec.domain, spec.plistPath])
-			await required(operations, "launchctl", ["kickstart", "-k", spec.target])
+			// Without `-k`, a job that is running but has not bound its port yet keeps starting.
+			await required(operations, "launchctl", ["kickstart", spec.target])
 			return readyStatus()
 		},
 		catch: (error) => error instanceof LaunchAgentError ? error : new LaunchAgentError(error instanceof Error ? error.message : String(error)),
@@ -436,7 +495,7 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 			const inspection = await readInspection(operations, spec)
 			if (compareLaunchAgent(inspection, spec).kind !== "equivalent") throw new LaunchAgentError("Cannot stop an absent, malformed, or divergent Motel service.")
 			const manager = requireKnownLaunchctlState(launchctlState(await optional(operations, "launchctl", ["print", spec.target])))
-			if (manager === "loaded") await required(operations, "launchctl", ["bootout", spec.target])
+			if (manager === "loaded") await bootout()
 			return Effect.runPromise(status)
 		},
 		catch: (error) => error instanceof LaunchAgentError ? error : new LaunchAgentError(error instanceof Error ? error.message : String(error)),
@@ -446,7 +505,14 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 			const inspection = await readInspection(operations, spec)
 			if (compareLaunchAgent(inspection, spec).kind !== "equivalent") throw new LaunchAgentError("Cannot restart an absent, malformed, or divergent Motel service.")
 			const manager = requireKnownLaunchctlState(launchctlState(await optional(operations, "launchctl", ["print", spec.target])))
-			if (manager === "not-loaded") await required(operations, "launchctl", ["bootstrap", spec.domain, spec.plistPath])
+			if (manager === "not-loaded") {
+				await clearPort()
+				await required(operations, "launchctl", ["bootstrap", spec.domain, spec.plistPath])
+			} else {
+				// Releases with a shared listener let a detached daemon run beside the job.
+				const health = await operations.getDaemonStatus()
+				if (health.running && health.managed && health.instanceId !== LAUNCH_AGENT_INSTANCE_ID) await operations.stopDetachedDaemon()
+			}
 			await required(operations, "launchctl", ["kickstart", "-k", spec.target])
 			return readyStatus()
 		},
@@ -456,7 +522,7 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 		try: async () => {
 			const hasPlist = await operations.exists(spec.plistPath)
 			const manager = requireKnownLaunchctlState(launchctlState(await optional(operations, "launchctl", ["print", spec.target])))
-			if (manager === "loaded") await required(operations, "launchctl", ["bootout", spec.target])
+			if (manager === "loaded") await bootout()
 			if (hasPlist) {
 				await operations.unlink(spec.plistPath)
 				return { removed: true }
@@ -518,7 +584,11 @@ export const createMotelLifecycle = (options: { readonly service?: LaunchAgentMa
 			})) as Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never>
 			: daemon.getStatus,
 		start: serviceEnabled
-			? service.status.pipe(Effect.flatMap((status): Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never> => route(status, service.start, daemon.ensure))) as Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never>
+			? service.status.pipe(Effect.flatMap((status): Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never> => 
+				// A healthy server is usable whatever its installed definition says, e.g. after an upgrade.
+				status.manager !== "unknown" && status.health.running && status.health.managed && status.configuration !== "missing"
+					? service.start
+					: route(status, service.start, daemon.ensure))) as Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never>
 			: daemon.ensure,
 		stop: serviceEnabled
 			? service.status.pipe(Effect.flatMap((status): Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never> =>

@@ -551,9 +551,9 @@ const RegistryLayer = Layer.effectDiscard(
  *
  * Socket lifecycle, graceful shutdown, and error propagation are managed
  * by the BunHttpServer layer's Scope — no hand-rolled start/stop plumbing.
- * `reusePort: true` is retained as defense-in-depth against TIME_WAIT
- * rebind conflicts (the registry-based adoption path in daemon.ts is the
- * primary protection, but this covers a raw `bun src/server.ts` restart).
+ * The listener is exclusive: with `reusePort`, a second server could bind
+ * the same address and silently take over new exports. Bun sets SO_REUSEADDR,
+ * so a restart still binds past connections in TIME_WAIT.
  */
 export const ServerLive = HttpRouter.serve(
 	Layer.mergeAll(ApiLayer, StaticLayer, RegistryLayer),
@@ -575,7 +575,6 @@ export const ServerLive = HttpRouter.serve(
 		port: config.otel.port,
 		hostname: config.otel.host,
 		idleTimeout: Math.ceil(config.otel.queryDeadlineMs / 1000) + 5,
-		reusePort: true,
 		routes: {
 			"/api/health": () => Response.json(healthPayload()),
 		},

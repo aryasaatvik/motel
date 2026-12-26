@@ -1,5 +1,6 @@
 import * as fs from "node:fs"
 import { promises as fsp } from "node:fs"
+import * as net from "node:net"
 import * as path from "node:path"
 import { Effect, Schema } from "effect"
 import { IngestReadiness } from "./ingestReadiness.ts"
@@ -26,6 +27,7 @@ const HEALTH_FAST_TIMEOUT_MS = 750
  *  before START_TIMEOUT_MS fires. */
 const HEALTH_PATIENT_TIMEOUT_MS = 3_000
 const INGEST_PROBE_TIMEOUT_MS = 3_000
+const PORT_PROBE_TIMEOUT_MS = 1_000
 
 type HealthShape = {
 	readonly ok: boolean
@@ -62,8 +64,12 @@ export type DaemonStatus = {
 	readonly readiness?: IngestReadiness
 	readonly running: boolean
 	readonly managed: boolean
+	/** Something holds the port without answering /api/health; it is never treated as absent. */
+	readonly unresponsive?: boolean
 	readonly service: string | null
 	readonly pid: number | null
+	/** What started the answering server: launchd's fixed ID, or a random one per detached daemon. */
+	readonly instanceId?: string | null
 	readonly url: string
 	readonly databasePath: string
 	readonly workdir: string | null
@@ -101,6 +107,22 @@ export class DaemonError extends Error {
 		super(message)
 	}
 }
+
+/**
+ * Only a refused connection proves that nothing listens. A paused or starved daemon still accepts
+ * connections through its kernel backlog, and a full backlog times out, so both count as occupied.
+ * A host that does not resolve has no listener either; starting there reports the real cause.
+ */
+const isPortFree = (host: string, port: number) => new Promise<boolean>((resolve) => {
+	const socket = net.connect({ host, port })
+	const settle = (free: boolean) => {
+		socket.destroy()
+		resolve(free)
+	}
+	socket.setTimeout(PORT_PROBE_TIMEOUT_MS, () => settle(false))
+	socket.once("connect", () => settle(false))
+	socket.once("error", (error: NodeJS.ErrnoException) => settle(error.code === "ECONNREFUSED" || error.code === "ENOTFOUND"))
+})
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -160,6 +182,10 @@ export const createDaemonManager = (options: DaemonOptions = {}): DaemonManager 
 	const forceStopTimeoutMs = options.forceStopTimeoutMs ?? 2_000
 	const mapError = (error: unknown) => new DaemonError(error instanceof Error ? error.message : String(error))
 	const readRegistryEntry = () => pickByUrl(listAliveEntries(config.runtimeDir), config.baseUrl, config.databasePath)
+	/** One process writes a database. A second daemon on another port would contend for it and run retention twice. */
+	const readOtherDatabaseOwner = () => listAliveEntries(config.runtimeDir).find((entry) =>
+		entry.url !== config.baseUrl && entry.databasePath === config.databasePath && isManagedDaemonProcess(entry)) ?? null
+	const unresponsiveListener = `Port ${config.port} accepts connections but did not answer /api/health. Its process was preserved and nothing was started; it may be busy, so retry, or inspect it with \`lsof -nP -iTCP:${config.port} -sTCP:LISTEN\`.`
 
 	const fetchHealth = async (timeoutMs: number = HEALTH_FAST_TIMEOUT_MS): Promise<HealthShape | null> => {
 		try {
@@ -312,9 +338,11 @@ export const createDaemonManager = (options: DaemonOptions = {}): DaemonManager 
 		const registry = readRegistryEntry()
 		const health = await fetchHealth(timeoutMs)
 		if (!health) {
+			const occupied = !await isPortFree(config.host, config.port)
 			return {
 				running: false,
 				managed: false,
+				unresponsive: occupied,
 				service: null,
 				pid: registry?.pid ?? null,
 				url: config.baseUrl,
@@ -323,7 +351,7 @@ export const createDaemonManager = (options: DaemonOptions = {}): DaemonManager 
 				startedAt: registry?.startedAt ?? null,
 				version: registry?.version ?? null,
 				sameWorkdir: registry ? workdirMatches(config.workdir, registry.workdir) : false,
-				reason: registry ? "Registry entry exists but daemon is not healthy." : null,
+				reason: registry ? "Registry entry exists but daemon is not healthy." : occupied ? unresponsiveListener : null,
 				logPath: config.logPath,
 				lockPath: config.lockPath,
 				registryPid: registry?.pid ?? null,
@@ -347,6 +375,7 @@ export const createDaemonManager = (options: DaemonOptions = {}): DaemonManager 
 			managed,
 			service: health.service,
 			pid: health.pid,
+			instanceId: health.instanceId ?? null,
 			url: health.url,
 			databasePath: health.databasePath,
 			workdir: health.workdir,
@@ -402,14 +431,18 @@ export const createDaemonManager = (options: DaemonOptions = {}): DaemonManager 
 			// Same reasoning for the post-lock re-check: another ensure()
 			// may have spawned a daemon between our first probe and the
 			// lock grant, and its initial health response can be slow
-			// while the runtime warms up.
+			// while the runtime warms up. An unresponsive listener is judged
+			// here too: it may have been a daemon that was still binding.
 			const rechecked = await getStatus(HEALTH_PATIENT_TIMEOUT_MS)
 			if (rechecked.managed && rechecked.running) {
 				return awaitExistingIngest(rechecked)
 			}
+			if (rechecked.unresponsive) throw new Error(unresponsiveListener)
 			if (rechecked.service !== null && rechecked.reason) {
 				throw new Error(rechecked.reason)
 			}
+			const owner = readOtherDatabaseOwner()
+			if (owner) throw new Error(`Motel process ${owner.pid} at ${owner.url} already writes ${config.databasePath}. Give a separate daemon its own database with MOTEL_OTEL_DB_PATH.`)
 
 			const logFd = await openLogFile()
 			const instanceId = crypto.randomUUID()

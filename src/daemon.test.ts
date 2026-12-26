@@ -165,6 +165,63 @@ describe("daemon manager", () => {
 		}
 	})
 
+	test("treats a paused daemon hidden from the registry as occupied, never as absent", async () => {
+		const owner = makeHarness()
+		const isolated = fs.mkdtempSync(path.join(os.tmpdir(), "motel-daemon-isolated-"))
+		activeHarnesses.push(owner)
+		const intruder = createDaemonManager({ repoRoot, runtimeDir: isolated, port: owner.port })
+		const listeners = () => Bun.spawnSync(["lsof", "-nP", "-t", `-iTCP:${owner.port}`, "-sTCP:LISTEN"]).stdout.toString().trim().split("\n")
+		const started = await Effect.runPromise(owner.manager.ensure)
+		if (started.pid === null) throw new Error("Expected managed daemon pid")
+		process.kill(started.pid, "SIGSTOP")
+		try {
+			const status = await Effect.runPromise(intruder.getStatus)
+			expect(status).toMatchObject({ running: false, unresponsive: true, pid: null, service: null })
+			expect(status.reason).toContain("accepts connections")
+			const attempts = await Promise.allSettled([Effect.runPromise(intruder.ensure), Effect.runPromise(intruder.ensure)])
+			for (const attempt of attempts) {
+				expect(attempt.status).toBe("rejected")
+				if (attempt.status === "rejected") expect(String(attempt.reason)).toContain("nothing was started")
+			}
+			expect(fs.existsSync(path.join(isolated, "telemetry.sqlite"))).toBe(false)
+			if (Bun.which("lsof")) expect(listeners()).toEqual([String(started.pid)])
+		} finally {
+			process.kill(started.pid, "SIGCONT")
+			fs.rmSync(isolated, { recursive: true, force: true })
+		}
+		expect((await Effect.runPromise(owner.manager.ensure)).pid).toBe(started.pid)
+	}, 30_000)
+
+	test("a second server cannot bind the port, and a restart can immediately", async () => {
+		const harness = makeHarness()
+		activeHarnesses.push(harness)
+		const started = await Effect.runPromise(harness.manager.ensure)
+		const second = fs.mkdtempSync(path.join(os.tmpdir(), "motel-daemon-second-"))
+		const child = Bun.spawn([process.execPath, "run", path.join(repoRoot, "src/server.ts")], {
+			env: { ...process.env, MOTEL_RUNTIME_DIR: second, MOTEL_OTEL_DB_PATH: path.join(second, "telemetry.sqlite"), MOTEL_OTEL_BASE_URL: `http://127.0.0.1:${harness.port}`, MOTEL_OTEL_PORT: String(harness.port) },
+			stdout: "pipe", stderr: "pipe",
+		})
+		try {
+			expect(await Promise.race([child.exited, Bun.sleep(10_000).then(() => "still running")])).not.toBe("still running")
+			expect(child.exitCode).not.toBe(0)
+		} finally {
+			child.kill("SIGKILL")
+			fs.rmSync(second, { recursive: true, force: true })
+		}
+		await Effect.runPromise(harness.manager.stop)
+		const restarted = await Effect.runPromise(harness.manager.ensure)
+		expect(restarted.running).toBe(true)
+		expect(restarted.pid).not.toBe(started.pid)
+	}, 30_000)
+
+	test("refuses a second daemon on another port for a database that already has a writer", async () => {
+		const harness = makeHarness()
+		activeHarnesses.push(harness)
+		await Effect.runPromise(harness.manager.ensure)
+		const other = createDaemonManager({ repoRoot, runtimeDir: harness.runtimeDir, databasePath: harness.databasePath, port: randomPort() })
+		await expect(Effect.runPromise(other.ensure)).rejects.toThrow("already writes")
+	})
+
 	test("validates legacy registry entries before adopting a shared daemon", async () => {
 		const harness = makeHarness()
 		activeHarnesses.push(harness)
