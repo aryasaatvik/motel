@@ -1,10 +1,10 @@
 core:changelogs:
-  - content: "---\npackages:\n  \"@aryasaatvik/motel\":\n    type: patch\n---\n\n### Accept compatible Effect releases\n\nMotel now depends on Effect 4.1.2 or any later compatible 4.x release, so a project that installs\nMotel shares its Effect version instead of getting a second copy.\n"
-    filename: effect-caret-ranges.md
+  - content: "---\npackages:\n  \"@aryasaatvik/motel\":\n    type: minor\n---\n\n## Keep one listener and keep it responsive\n\n- A second server can no longer bind an address that is already in use and take over its exports without an error. It fails to start instead.\n- `motel start` launches a server only when nothing listens on the port. It returns a healthy server as it is, where it used to restart one that runs as the macOS service, and it reports a server that accepts connections without answering as unresponsive and leaves it alone.\n- `motel start` refuses to open a database that another managed server on a different port is writing.\n- `motel service install` stops a detached server before the service takes over its port, and reports success only when the service itself is answering. It installs nothing while a server it cannot identify holds the port.\n- The macOS service runs at normal priority instead of as a throttled background job. Run `motel service install --replace` once to update an installed service. Until then `motel start` keeps using the running server, and `motel stop` and `motel restart` refuse.\n- Commits rarely run a write-ahead log checkpoint themselves. On a 4 GB store at its size limit, the 95th percentile for writing 20 spans fell from about 195 ms to under 90 ms.\n\n## Require Effect 4.2 and OpenTelemetry 3\n\nNew installs of earlier versions fail with a missing `@opentelemetry/sdk-trace` module, because current `@effect/opentelemetry` releases need OpenTelemetry 3. Motel now depends on those versions directly.\n"
+    filename: exclusive-listener.md
     v: 0.0.0
 core:packages:
   - changelogIds:
-      - effect-caret-ranges.md
+      - exclusive-listener.md
     id: npm:@aryasaatvik/motel
     updated: true
 npm:packages:
