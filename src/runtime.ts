@@ -2,7 +2,7 @@ import * as NodeSdk from "@effect/opentelemetry/NodeSdk"
 import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-http"
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http"
 import { SimpleLogRecordProcessor } from "@opentelemetry/sdk-logs"
-import { SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base"
+import { SimpleSpanProcessor } from "@opentelemetry/sdk-trace"
 import { Layer, ManagedRuntime } from "effect"
 import { config } from "./config.js"
 import { TelemetryStoreLive } from "./services/TelemetryStore.js"
@@ -10,16 +10,16 @@ import { TelemetryStoreLive } from "./services/TelemetryStore.js"
 import { TelemetryQueryLive } from "./services/TelemetryQuery.js"
 
 const telemetryLayer = NodeSdk.layer(() => ({
-	spanProcessor: new SimpleSpanProcessor(
-		new OTLPTraceExporter({
+	spanProcessor: new SimpleSpanProcessor({
+		exporter: new OTLPTraceExporter({
 			url: config.otel.exporterUrl,
 		}),
-	),
-	logRecordProcessor: new SimpleLogRecordProcessor(
-		new OTLPLogExporter({
+	}),
+	logRecordProcessor: new SimpleLogRecordProcessor({
+		exporter: new OTLPLogExporter({
 			url: config.otel.logsExporterUrl,
 		}),
-	),
+	}),
 	loggerMergeWithExisting: false,
 	resource: {
 		serviceName: config.otel.serviceName,

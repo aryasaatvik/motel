@@ -609,10 +609,12 @@ const makeTelemetryStoreEffect = (opts: TelemetryStoreOptions) =>
 					PRAGMA journal_mode = WAL;
 					PRAGMA synchronous = NORMAL;
 					PRAGMA temp_store = MEMORY;
-					-- WAL checkpoint automatically when it grows past ~16MB. Without
-					-- this the WAL happily runs into the hundreds of MB and queries
-					-- start paying the cost of walking the WAL on every read.
-					PRAGMA wal_autocheckpoint = 4000;
+					-- Maintenance checkpoints at least every 10 seconds. A commit that
+					-- crosses this limit checkpoints inside the ingest request instead,
+					-- which on a store at its size cap stalls writers for hundreds of
+					-- milliseconds. So this is only the fallback (128MB, the retained
+					-- size below) for bursts and for when maintenance is not running.
+					PRAGMA wal_autocheckpoint = 32768;
 					-- Retained WAL size after a reset; not a cap while readers hold snapshots.
 					PRAGMA journal_size_limit = 134217728;
 

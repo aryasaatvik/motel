@@ -19,7 +19,7 @@ export type LaunchAgentSpec = {
 	readonly environment: Readonly<Record<string, string>>
 	readonly runAtLoad: true
 	readonly keepAlive: true
-	readonly processType: "Background"
+	readonly processType: "Interactive"
 }
 
 type PlistObject = Readonly<Record<string, unknown>>
@@ -50,6 +50,8 @@ export type LaunchAgentOperations = {
 	readonly unlink: (file: string) => Promise<void>
 	readonly run: (command: string, args: readonly string[]) => Promise<CommandResult>
 	readonly getDaemonStatus: () => Promise<DaemonStatus>
+	/** Stops a verified managed daemon that launchd does not own. */
+	readonly stopDetachedDaemon: () => Promise<unknown>
 	readonly probeDaemonIngest: () => Promise<boolean>
 	readonly version: string
 }
@@ -117,7 +119,9 @@ export const buildLaunchAgentSpec = (options: { readonly home?: string; readonly
 		},
 		runAtLoad: true,
 		keepAlive: true,
-		processType: "Background",
+		// Other processes wait for this server: a `Background` job is throttled to
+		// the lowest CPU and disk priority, and a busy Mac then stalls every export.
+		processType: "Interactive",
 	}
 }
 
@@ -261,6 +265,7 @@ const defaultOperations = (): LaunchAgentOperations => {
 			return { exitCode, stdout, stderr }
 		},
 		getDaemonStatus: () => Effect.runPromise(daemon.getStatus),
+		stopDetachedDaemon: () => Effect.runPromise(daemon.stop),
 		probeDaemonIngest,
 		version: MOTEL_VERSION,
 		platform: process.platform,
@@ -344,8 +349,10 @@ export type LaunchAgentManager = {
 	readonly restart: Effect.Effect<LaunchAgentStatus, LaunchAgentError>
 }
 
-export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied?: Partial<LaunchAgentOperations>): LaunchAgentManager => {
-	const operations = { ...defaultOperations(), ...supplied }
+export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied?: LaunchAgentOperations): LaunchAgentManager => {
+	// Never merged over the defaults: an operation missing from a test double must fail,
+	// not act on this machine's shared service.
+	const operations = supplied ?? defaultOperations()
 	const available = operations.platform === "darwin"
 	const macOnly = <A>(effect: Effect.Effect<A, LaunchAgentError>) =>
 		available ? effect : Effect.fail(new LaunchAgentError("Motel service management is available only on macOS LaunchAgent hosts."))
@@ -391,6 +398,12 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 		},
 		catch: (error) => error instanceof LaunchAgentError ? error : new LaunchAgentError(error instanceof Error ? error.message : String(error)),
 	})
+	/** The listener is exclusive, so a job started beside a detached daemon could never bind. */
+	const stopDetached = async (manager: LaunchAgentStatus["manager"]) => {
+		if (manager !== "not-loaded") return
+		const health = await operations.getDaemonStatus()
+		if (health.running && health.managed) await operations.stopDetachedDaemon()
+	}
 	const install = (replace: boolean) => Effect.tryPromise({
 		try: async () => {
 			requireValidRetention(spec)
@@ -403,6 +416,7 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 			if (comparison.kind === "equivalent") {
 				if (manager === "loaded") return Effect.runPromise(status)
 				await requireExecutables()
+				await stopDetached(manager)
 				await required(operations, "launchctl", ["bootstrap", spec.domain, spec.plistPath])
 				await required(operations, "launchctl", ["enable", spec.target])
 				await required(operations, "launchctl", ["kickstart", "-k", spec.target])
@@ -411,6 +425,7 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 			await requireExecutables()
 			if (manager === "loaded" && !replace) throw new LaunchAgentError("Motel has a loaded LaunchAgent job that does not match the requested install state. Re-run with --replace to boot it out before installing.")
 			if (manager === "loaded") await required(operations, "launchctl", ["bootout", spec.target])
+			await stopDetached(manager)
 			await operations.mkdir(spec.workingDirectory)
 			await writeAtomically(operations, target)
 			await required(operations, "launchctl", ["bootstrap", spec.domain, spec.plistPath])
@@ -422,11 +437,17 @@ export const createLaunchAgentManager = (spec = buildLaunchAgentSpec(), supplied
 	})
 	const start = Effect.tryPromise({
 		try: async () => {
+			const manager = requireKnownLaunchctlState(launchctlState(await optional(operations, "launchctl", ["print", spec.target])))
+			// Other projects export to this server, so starting never replaces one that is
+			// alive. Drift in the definition or a stall is for `restart` or `service install`.
+			const health = await operations.getDaemonStatus()
+			if (health.running && health.managed) return Effect.runPromise(status)
+			if (health.unresponsive) throw new LaunchAgentError(health.reason ?? "Motel is not answering. Its process was preserved.")
 			const inspection = await readInspection(operations, spec)
 			if (compareLaunchAgent(inspection, spec).kind !== "equivalent") throw new LaunchAgentError("Cannot start an absent, malformed, or divergent Motel service.")
-			const manager = requireKnownLaunchctlState(launchctlState(await optional(operations, "launchctl", ["print", spec.target])))
 			if (manager === "not-loaded") await required(operations, "launchctl", ["bootstrap", spec.domain, spec.plistPath])
-			await required(operations, "launchctl", ["kickstart", "-k", spec.target])
+			// Without `-k`, a job that is running but has not bound its port yet keeps starting.
+			await required(operations, "launchctl", ["kickstart", spec.target])
 			return readyStatus()
 		},
 		catch: (error) => error instanceof LaunchAgentError ? error : new LaunchAgentError(error instanceof Error ? error.message : String(error)),
@@ -518,7 +539,11 @@ export const createMotelLifecycle = (options: { readonly service?: LaunchAgentMa
 			})) as Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never>
 			: daemon.getStatus,
 		start: serviceEnabled
-			? service.status.pipe(Effect.flatMap((status): Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never> => route(status, service.start, daemon.ensure))) as Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never>
+			? service.status.pipe(Effect.flatMap((status): Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never> => 
+				// A healthy server is usable whatever its installed definition says, e.g. after an upgrade.
+				status.manager !== "unknown" && status.health.running && status.health.managed && status.configuration !== "missing"
+					? Effect.succeed(status)
+					: route(status, service.start, daemon.ensure))) as Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never>
 			: daemon.ensure,
 		stop: serviceEnabled
 			? service.status.pipe(Effect.flatMap((status): Effect.Effect<DaemonStatus | LaunchAgentStatus, unknown, never> =>
