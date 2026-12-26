@@ -68,6 +68,8 @@ export type DaemonStatus = {
 	readonly unresponsive?: boolean
 	readonly service: string | null
 	readonly pid: number | null
+	/** What started the answering server: launchd's fixed ID, or a random one per detached daemon. */
+	readonly instanceId?: string | null
 	readonly url: string
 	readonly databasePath: string
 	readonly workdir: string | null
@@ -373,6 +375,7 @@ export const createDaemonManager = (options: DaemonOptions = {}): DaemonManager 
 			managed,
 			service: health.service,
 			pid: health.pid,
+			instanceId: health.instanceId ?? null,
 			url: health.url,
 			databasePath: health.databasePath,
 			workdir: health.workdir,

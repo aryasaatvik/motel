@@ -7,6 +7,7 @@ import {
 	createLaunchAgentManager,
 	createMotelLifecycle,
 	inspectLaunchAgentJson,
+	LAUNCH_AGENT_INSTANCE_ID,
 	LAUNCH_AGENT_RETENTION_KEYS,
 	renderLaunchAgentPlist,
 	usesLaunchAgentRuntime,
@@ -42,6 +43,7 @@ const daemonStatus = (overrides: Partial<DaemonStatus> = {}): DaemonStatus => ({
 	managed: true,
 	service: "motel-local-server",
 	pid: 123,
+	instanceId: LAUNCH_AGENT_INSTANCE_ID,
 	url: "http://127.0.0.1:27686",
 	databasePath: `${spec.workingDirectory}/telemetry.sqlite`,
 	workdir: spec.workingDirectory,
@@ -56,8 +58,9 @@ const daemonStatus = (overrides: Partial<DaemonStatus> = {}): DaemonStatus => ({
 })
 
 const stoppedStatus = daemonStatus({ running: false, managed: false, service: null, pid: null, registryPid: null })
+const detachedStatus = daemonStatus({ pid: 456, registryPid: 456, instanceId: "detached" })
 
-const makeHarness = (options: { readonly spec?: LaunchAgentSpec; readonly installed?: boolean; readonly missingExecutables?: readonly string[]; readonly plist?: Record<string, unknown>; readonly plutilExitCode?: number; readonly launchctlPrintExitCode?: number; readonly launchctlPrintStderr?: string; readonly bootoutExitCode?: number; readonly health?: DaemonStatus; readonly healthAfterKickstart?: DaemonStatus; readonly readyAfter?: number } = {}) => {
+const makeHarness = (options: { readonly spec?: LaunchAgentSpec; readonly installed?: boolean; readonly missingExecutables?: readonly string[]; readonly plist?: Record<string, unknown>; readonly plutilExitCode?: number; readonly launchctlPrintExitCode?: number; readonly launchctlPrintStderr?: string; readonly bootoutExitCode?: number; readonly health?: DaemonStatus; readonly healthAfterKickstart?: DaemonStatus; readonly readyAfter?: number; readonly healthAfterBootout?: DaemonStatus; readonly exitsAfterPrints?: number } = {}) => {
 	let installed = options.installed ?? false
 	let plist = options.plist ?? plistValue()
 	let launchctlPrintExitCode = options.launchctlPrintExitCode ?? 113
@@ -65,6 +68,7 @@ const makeHarness = (options: { readonly spec?: LaunchAgentSpec; readonly instal
 	const fileEvents: string[] = []
 	let health = options.health ?? daemonStatus()
 	let probeCalls = 0
+	let printsUntilExit: number | null = null
 	const files = new Map<string, string>()
 	const operations: LaunchAgentOperations = {
 		platform: "darwin",
@@ -84,14 +88,21 @@ const makeHarness = (options: { readonly spec?: LaunchAgentSpec; readonly instal
 		run: async (command, args) => {
 			calls.push([command, ...args])
 			if (command === "plutil") return { exitCode: options.plutilExitCode ?? 0, stdout: JSON.stringify(plist), stderr: "invalid plist" }
+			if (command === "launchctl" && args[0] === "print" && printsUntilExit !== null && printsUntilExit-- <= 0) {
+				launchctlPrintExitCode = 113
+				printsUntilExit = null
+			}
 			if (command === "launchctl" && args[0] === "print") return { exitCode: launchctlPrintExitCode, stdout: "", stderr: options.launchctlPrintStderr ?? (launchctlPrintExitCode === 113 ? "Could not find service" : "") }
 			if (command === "launchctl" && args[0] === "bootout") {
 				const exitCode = options.bootoutExitCode ?? 0
-				if (exitCode === 0) launchctlPrintExitCode = 113
+				if (exitCode === 0) {
+					printsUntilExit = options.exitsAfterPrints ?? 0
+					health = options.healthAfterBootout ?? stoppedStatus
+				}
 				return { exitCode, stdout: "", stderr: "could not boot out" }
 			}
 			if (command === "launchctl" && args[0] === "bootstrap") launchctlPrintExitCode = 0
-			if (command === "launchctl" && args[0] === "kickstart") health = options.healthAfterKickstart ?? options.health ?? daemonStatus()
+			if (command === "launchctl" && args[0] === "kickstart") health = options.healthAfterKickstart ?? daemonStatus()
 			return { exitCode: 0, stdout: "", stderr: "" }
 		},
 		getDaemonStatus: async () => health,
@@ -259,6 +270,7 @@ describe("LaunchAgent lifecycle", () => {
 		expect(harness.calls.filter(([command]) => command === "launchctl")).toEqual([
 			["launchctl", "print", spec.target],
 			["launchctl", "bootout", spec.target],
+			["launchctl", "print", spec.target],
 			["launchctl", "bootstrap", spec.domain, spec.plistPath],
 			["launchctl", "enable", spec.target],
 			["launchctl", "kickstart", "-k", spec.target],
@@ -299,6 +311,7 @@ describe("LaunchAgent lifecycle", () => {
 		expect(harness.calls).toEqual([
 			["launchctl", "print", spec.target],
 			["launchctl", "bootout", spec.target],
+			["launchctl", "print", spec.target],
 		])
 	})
 
@@ -332,12 +345,49 @@ describe("LaunchAgent lifecycle", () => {
 
 	test("stops a detached daemon before launchd's server needs the port", async () => {
 		for (const installed of [false, true]) {
-			const harness = makeHarness({ installed, launchctlPrintExitCode: 113, healthAfterKickstart: daemonStatus() })
+			const harness = makeHarness({ installed, launchctlPrintExitCode: 113, health: detachedStatus })
 			await Effect.runPromise(harness.manager.install(false))
 			const steps = harness.calls.map(([command, action]) => `${command} ${action}`)
 			expect(steps.filter((step) => step === "motel stop")).toHaveLength(1)
 			expect(steps.indexOf("motel stop")).toBeLessThan(steps.indexOf("launchctl bootstrap"))
 		}
+	})
+
+	test("replaces a job that shared its port with a detached daemon", async () => {
+		const outdated = { installed: true, plist: { ...plistValue(), ProcessType: "Background" }, launchctlPrintExitCode: 0 }
+		const replaced = makeHarness({ ...outdated, healthAfterBootout: detachedStatus, exitsAfterPrints: 2 })
+		expect((await Effect.runPromise(replaced.manager.install(true))).health.instanceId).toBe(LAUNCH_AGENT_INSTANCE_ID)
+		// launchd refuses to load the job again until its old process has exited.
+		expect(replaced.calls.map(([command, action]) => `${command} ${action}`).filter((step) => !step.startsWith("plutil"))).toEqual([
+			"launchctl print", "launchctl bootout", "launchctl print", "launchctl print", "launchctl print",
+			"motel stop", "launchctl bootstrap", "launchctl enable", "launchctl kickstart", "launchctl print",
+		])
+
+		const restarted = makeHarness({ installed: true, launchctlPrintExitCode: 0, health: detachedStatus })
+		await Effect.runPromise(restarted.manager.restart)
+		expect(restarted.calls.filter(([command]) => command === "motel")).toHaveLength(1)
+		const own = makeHarness({ installed: true, launchctlPrintExitCode: 0 })
+		await Effect.runPromise(own.manager.restart)
+		expect(own.calls.filter(([command]) => command === "motel")).toEqual([])
+	})
+
+	test("installs nothing while a server it may not stop holds the port", async () => {
+		for (const health of [
+			{ ...stoppedStatus, unresponsive: true, reason: "Port 27686 accepts connections but did not answer." },
+			daemonStatus({ managed: false, reason: "Responsive motel server is not an identity-verified managed daemon." }),
+			daemonStatus({ running: false, managed: false, service: "other", reason: "Port 27686 is in use by other." }),
+		]) {
+			const harness = makeHarness({ health })
+			await expect(Effect.runPromise(harness.manager.install(false))).rejects.toThrow(health.reason!)
+			expect(harness.fileEvents).toEqual([])
+			expect(harness.calls).toEqual([["launchctl", "print", spec.target]])
+		}
+	})
+
+	test("starting reports a server that rejects telemetry without touching it", async () => {
+		const harness = makeHarness({ installed: true, launchctlPrintExitCode: 0, readyAfter: 1 })
+		await expect(Effect.runPromise(harness.manager.start)).rejects.toThrow("does not accept telemetry")
+		expect(harness.calls).toEqual([["launchctl", "print", spec.target]])
 	})
 
 	test("starting leaves a live server alone, even when its installed definition has drifted", async () => {
@@ -363,6 +413,7 @@ describe("LaunchAgent lifecycle", () => {
 		expect(harness.calls).toEqual([
 			["launchctl", "print", spec.target],
 			["launchctl", "bootout", spec.target],
+			["launchctl", "print", spec.target],
 		])
 	})
 
@@ -375,6 +426,7 @@ describe("LaunchAgent lifecycle", () => {
 		expect(harness.calls.filter(([command]) => command === "launchctl")).toEqual([
 			["launchctl", "print", spec.target],
 			["launchctl", "bootout", spec.target],
+			["launchctl", "print", spec.target],
 			["launchctl", "bootstrap", spec.domain, spec.plistPath],
 			["launchctl", "enable", spec.target],
 			["launchctl", "kickstart", "-k", spec.target],
@@ -472,6 +524,7 @@ describe("supervisor-aware top-level lifecycle", () => {
 		const outdated = { installed: false, configuration: "divergent" as const }
 		const healthy = createMotelLifecycle({ service: fakeService(outdated, events), daemon })
 		expect((await Effect.runPromise(healthy.start)).running).toBe(true)
+		expect(events.splice(0)).toEqual(["service:start"])
 		const stopped = createMotelLifecycle({ service: fakeService({ ...outdated, health: stoppedStatus }, events), daemon })
 		await expect(Effect.runPromise(stopped.start)).rejects.toThrow("--replace")
 		expect(events).toEqual([])
