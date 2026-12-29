@@ -16,16 +16,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 const TUISTORY_BIN = "tuistory"
+const hasTuistory = Bun.which(TUISTORY_BIN) !== null
+const tuiTest = it.skipIf(!hasTuistory)
 const SESSION = `motel-trace-width-${Date.now()}`
-
-const hasTuistory = async () => {
-	try {
-		const proc = Bun.spawn({ cmd: ["which", TUISTORY_BIN], stdout: "pipe", stderr: "ignore" })
-		return (await proc.exited) === 0
-	} catch {
-		return false
-	}
-}
 
 const tui = async (args: readonly string[]) => {
 	const proc = Bun.spawn({ cmd: [TUISTORY_BIN, ...args], stdout: "pipe", stderr: "pipe" })
@@ -55,11 +48,9 @@ describe("trace details waterfall width (end-to-end TUI)", () => {
 	const port = 45_000 + Math.floor(Math.random() * 5_000)
 	const daemonEnv = { MOTEL_RUNTIME_DIR: tempDir, MOTEL_OTEL_DB_PATH: dbPath, MOTEL_OTEL_BASE_URL: `http://127.0.0.1:${port}`, MOTEL_OTEL_QUERY_URL: `http://127.0.0.1:${port}`, MOTEL_OTEL_PORT: String(port) }
 	const lastServicePath = join(tempDir, "last-service.txt")
-	let canRun = false
 
 	beforeAll(async () => {
-		canRun = await hasTuistory()
-		if (!canRun) return
+		if (!hasTuistory) return
 
 		writeFileSync(lastServicePath, "waterfall-repro")
 
@@ -103,7 +94,7 @@ describe("trace details waterfall width (end-to-end TUI)", () => {
 	}, 60_000)
 
 	afterAll(async () => {
-		if (canRun) {
+		if (hasTuistory) {
 			await tui(["close", "--session", SESSION])
 			const stop = Bun.spawn({ cmd: ["bun", "run", "src/motel.ts", "stop"], cwd: process.cwd(), env: { ...process.env, ...daemonEnv }, stdout: "ignore", stderr: "ignore" })
 			await stop.exited
@@ -111,9 +102,7 @@ describe("trace details waterfall width (end-to-end TUI)", () => {
 		try { rmSync(tempDir, { recursive: true, force: true }) } catch {}
 	})
 
-	it("fills the full-width trace details pane in narrow mode", async () => {
-		if (!canRun) return
-
+	tuiTest("fills the full-width trace details pane in narrow mode", async () => {
 		await press("return")
 		const snap = await snapshot()
 		const divider = dividerWidth(snap)

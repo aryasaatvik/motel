@@ -20,21 +20,13 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 const TUISTORY_BIN = "tuistory"
+const hasTuistory = Bun.which(TUISTORY_BIN) !== null
+const tuiTest = it.skipIf(!hasTuistory)
 const SESSION = `motel-repro-${Date.now()}`
 
 // ---------------------------------------------------------------------------
 // tuistory wrappers
 // ---------------------------------------------------------------------------
-
-const hasTuistory = async () => {
-	try {
-		const proc = Bun.spawn({ cmd: ["which", TUISTORY_BIN], stdout: "pipe", stderr: "ignore" })
-		const code = await proc.exited
-		return code === 0
-	} catch {
-		return false
-	}
-}
 
 const tui = async (args: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> => {
 	const proc = Bun.spawn({ cmd: [TUISTORY_BIN, ...args], stdout: "pipe", stderr: "pipe" })
@@ -106,11 +98,9 @@ describe("waterfall collapse/expand (end-to-end TUI)", () => {
 	const port = 40_000 + Math.floor(Math.random() * 5_000)
 	const daemonEnv = { MOTEL_RUNTIME_DIR: tempDir, MOTEL_OTEL_DB_PATH: dbPath, MOTEL_OTEL_BASE_URL: `http://127.0.0.1:${port}`, MOTEL_OTEL_QUERY_URL: `http://127.0.0.1:${port}`, MOTEL_OTEL_PORT: String(port) }
 	const lastServicePath = join(tempDir, "last-service.txt")
-	let canRun = false
 
 	beforeAll(async () => {
-		canRun = await hasTuistory()
-		if (!canRun) return
+		if (!hasTuistory) return
 
 		// Pin selected service so the TUI lands on our seeded trace immediately.
 		writeFileSync(lastServicePath, SERVICE_NAME)
@@ -174,7 +164,7 @@ describe("waterfall collapse/expand (end-to-end TUI)", () => {
 	}, 60_000)
 
 	afterAll(async () => {
-		if (canRun) {
+		if (hasTuistory) {
 			await tui(["close", "--session", SESSION])
 			const stop = Bun.spawn({ cmd: ["bun", "run", "src/motel.ts", "stop"], cwd: process.cwd(), env: { ...process.env, ...daemonEnv }, stdout: "ignore", stderr: "ignore" })
 			await stop.exited
@@ -184,9 +174,7 @@ describe("waterfall collapse/expand (end-to-end TUI)", () => {
 		} catch {}
 	})
 
-	it("collapse → expand cycle preserves the visible span list", async () => {
-		if (!canRun) return // tuistory unavailable: skip
-
+	tuiTest("collapse → expand cycle preserves the visible span list", async () => {
 		// Enter the span navigation pane.
 		await press("return")
 		// Visible order: root, siblingBefore, parent, childA..F, siblingAfter, tail, tailChild, tailGrandchild
@@ -232,9 +220,7 @@ describe("waterfall collapse/expand (end-to-end TUI)", () => {
 		expect(after).toEqual(before)
 	}, 60_000)
 
-	it("a SINGLE collapse/expand cycle does not drift the visible list", async () => {
-		if (!canRun) return
-
+	tuiTest("a SINGLE collapse/expand cycle does not drift the visible list", async () => {
 		await press("escape")
 		await press("escape")
 		await press("return")
@@ -248,9 +234,7 @@ describe("waterfall collapse/expand (end-to-end TUI)", () => {
 		expect(after).toEqual(baseline)
 	}, 60_000)
 
-	it("repeated h/l cycles do not drift the visible list", async () => {
-		if (!canRun) return
-
+	tuiTest("repeated h/l cycles do not drift the visible list", async () => {
 		// Reset by re-entering nav: esc out of any sub-mode then re-enter.
 		await press("escape")
 		await press("escape")
