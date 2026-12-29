@@ -61,7 +61,7 @@ the service:
 
 ```bash
 bun install --frozen-lockfile
-bun run web:build
+bun run build:web
 bun link
 motel service install
 ```
@@ -200,6 +200,25 @@ GET /api/ai/calls                            AI SDK call inspector
 - `c` — copy paste-ready setup instructions for another app
 - `o` — open selected trace in the browser
 - `q` — quit
+
+## Development
+
+```bash
+bun install --frozen-lockfile
+bun run verify
+```
+
+`bun run verify` is the gate to run before a push. It typechecks the root package and the web UI,
+runs the Effect diagnostics and runs the test suite, without changing tracked files. Use
+`bun run verify` rather than `bun check`, which is Bun's own type checker.
+
+- The terminal UI tests need `tuistory` on your `PATH`. Without it they are reported as skipped. CI
+  does not install it, so they are skipped there too.
+- `verify` does not build the web UI (`bun run build:web`) or test the packed npm artifact
+  (`bun run package:check`). `bun run release:check` runs `verify` and `package:check`.
+- CI runs `verify` and `build:web` on each pull request.
+- Every push to `dev`, including a merge, runs `release:check` and then Tegami, which publishes a
+  version that has been prepared but not yet released. See [`docs/release.md`](docs/release.md).
 
 ## Privacy note
 

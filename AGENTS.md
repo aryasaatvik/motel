@@ -25,12 +25,13 @@
 - Query logs for one span: `motel span-logs <span-id>`
 - Query facets via CLI: `motel facets <traces|logs> <field>`
 - Print Effect setup instructions: `bun run instructions`
-- Build the web UI: `bun run web:build`
-- Dev the web UI (with hot reload): `bun run web:dev`
+- Build the web UI: `bun run build:web`
+- Dev the web UI (with hot reload): `bun run dev:web`
 - Typecheck the root package: `bun run typecheck` (`tsconfig.json` covers `src/` only)
-- Typecheck the web UI: `bun run web:typecheck` (`web/tsconfig.json`)
-- Full release gate: `bun run release:check` (root and web typechecks, Effect LSP diagnostics, tests, `bun run release:validate`)
-- Effect LSP diagnostics over the whole project: `bunx effect-language-service diagnostics --project tsconfig.json --format text`
+- Typecheck the web UI: `bun run typecheck:web` (`web/tsconfig.json`)
+- Effect LSP diagnostics over the whole project: `bun run effect:check`
+- Development gate: `bun run verify` (root and web typechecks, Effect LSP diagnostics, tests)
+- Release gate: `bun run release:check` (`bun run verify`, then `bun run package:check`)
 - Effect LSP interactive setup wizard: `bunx effect-language-service setup`
 
 ## Release Strategy
@@ -38,7 +39,7 @@
 - Releases are run by the default `dev` branch GitHub Action with Tegami and npm trusted publishing; local sessions only prepare or verify releases.
 - Tags are versioned as `vX.Y.Z`; list them with `git tag --sort=-version:refname`.
 - Add user-facing release notes under `.tegami/` and commit them with the implementation they describe.
-- `bun run version:packages` consumes pending entries, updates the package version and changelog, writes the publish lock, and opens or updates `tegami/version-packages` against `dev`.
+- `bun run release:version` consumes pending entries, updates the package version and changelog, writes the publish lock, and opens or updates `tegami/version-packages` against `dev`.
 - After the version pull request is merged, the `publish.yml` workflow runs the release checks, then `tegami ci` publishes through npm OIDC, pushes the matching `v<version>` tag, and creates the GitHub Release.
 - The npm trusted publisher is `aryasaatvik/motel` + `publish.yml` with no environment; no `NPM_TOKEN` or npm stage publishing is used.
 - See `docs/release.md` for the workflow and verification procedure.
@@ -48,11 +49,15 @@
 The repo is wired up with `@effect/language-service` as a `tsconfig.json` `plugins` entry. Editors that pick up the TypeScript workspace plugin (Zed, VSCode, Cursor, NVim via vtsls) will surface Effect-specific diagnostics, quick fixes, and refactors inline. In Zed this requires selecting the workspace TypeScript version — it does so automatically when `node_modules/typescript` is present.
 
 ## Verification
+- `bun run verify` is the standard gate before a push, and CI runs it on every pull request. It
+  changes no tracked files. Use the narrower commands for focused iteration.
+- There is no `check` script. `bun check` is Bun's native type checker and does not replace `verify`.
 - `bun run typecheck` typechecks the root package only. `web/` has its own `web/tsconfig.json`, so
-  UI changes also need `bun run web:typecheck`.
-- `bun run release:check` is the full gate: root and web typechecks, Effect LSP diagnostics, the
-  test suite, and `bun run release:validate`. Use it for release work; use the narrower commands for
-  focused iteration.
+  UI changes also need `bun run typecheck:web`.
+- `verify` leaves out the web build, which CI runs separately, and `bun run package:check`, which
+  builds the web UI and installs the packed npm artifact into a temporary prefix.
+- `bun run release:check` adds `package:check` to `verify`. Use it for release work.
+- The repo has no lint or format tooling, matching upstream.
 - For runtime verification, start the TUI or server once, then query `http://127.0.0.1:27686/api/services`, `http://127.0.0.1:27686/api/spans/<span-id>`, `http://127.0.0.1:27686/openapi.json`, and `motel logs motel-otel-tui`.
 - For span-centric debugging, use `http://127.0.0.1:27686/api/spans/search?...`, `http://127.0.0.1:27686/api/spans/<span-id>/logs`, and `http://127.0.0.1:27686/api/traces/<trace-id>/spans`.
 
@@ -119,8 +124,8 @@ The repo is wired up with `@effect/language-service` as a `tsconfig.json` `plugi
   - Runtime and lifecycle contracts: query scheduling, retention, startup readiness, daemon and
     LaunchAgent management, HTTP routes, and the CLI command tree.
   - `src/ui/*.repro.test.ts` drive the real TUI under `tuistory` to reproduce regressions, using
-    deterministic traces seeded into SQLite by child processes. They become no-op passes when
-    `tuistory` is absent, so a green run there does not prove the TUI paths ran.
+    deterministic traces seeded into SQLite by child processes. They are reported as skipped
+    when `tuistory` is absent, so a green run with skips does not prove the TUI paths ran.
 
 ## Effect Observability Guidance
 - Inspect the target repo’s existing Effect runtime and observability wiring before adding anything new.

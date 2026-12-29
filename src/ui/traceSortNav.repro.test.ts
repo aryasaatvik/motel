@@ -16,16 +16,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 const TUISTORY_BIN = "tuistory"
+const hasTuistory = Bun.which(TUISTORY_BIN) !== null
+const tuiTest = it.skipIf(!hasTuistory)
 const SESSION = `motel-sort-${Date.now()}`
-
-const hasTuistory = async () => {
-	try {
-		const proc = Bun.spawn({ cmd: ["which", TUISTORY_BIN], stdout: "pipe", stderr: "ignore" })
-		return (await proc.exited) === 0
-	} catch {
-		return false
-	}
-}
 
 const tui = async (args: readonly string[]) => {
 	const proc = Bun.spawn({ cmd: [TUISTORY_BIN, ...args], stdout: "pipe", stderr: "pipe" })
@@ -96,11 +89,9 @@ describe("trace navigation after changing sort", () => {
 	const port = 50_000 + Math.floor(Math.random() * 5_000)
 	const daemonEnv = { MOTEL_RUNTIME_DIR: tempDir, MOTEL_OTEL_DB_PATH: dbPath, MOTEL_OTEL_BASE_URL: `http://127.0.0.1:${port}`, MOTEL_OTEL_QUERY_URL: `http://127.0.0.1:${port}`, MOTEL_OTEL_PORT: String(port) }
 	const lastServicePath = join(tempDir, "last-service.txt")
-	let canRun = false
 
 	beforeAll(async () => {
-		canRun = await hasTuistory()
-		if (!canRun) return
+		if (!hasTuistory) return
 
 		writeFileSync(lastServicePath, SERVICE_NAME)
 
@@ -143,7 +134,7 @@ describe("trace navigation after changing sort", () => {
 	}, 60_000)
 
 	afterAll(async () => {
-		if (canRun) {
+		if (hasTuistory) {
 			await tui(["close", "--session", SESSION])
 			const stop = Bun.spawn({ cmd: ["bun", "run", "src/motel.ts", "stop"], cwd: process.cwd(), env: { ...process.env, ...daemonEnv }, stdout: "ignore", stderr: "ignore" })
 			await stop.exited
@@ -157,8 +148,7 @@ describe("trace navigation after changing sort", () => {
 	const RECENT_ORDER = ["opO", "opN", "opM", "opL", "opK", "opJ", "opI", "opH", "opG", "opF", "opE", "opD", "opC", "opB", "opA"]
 	const SLOWEST_ORDER = ["opH", "opL", "opD", "opF", "opJ", "opB", "opM", "opE", "opN", "opI", "opA", "opO", "opC", "opG", "opK"]
 
-	it("default sort is 'recent' (most recent first), selection starts at the top", async () => {
-		if (!canRun) return
+	tuiTest("default sort is 'recent' (most recent first), selection starts at the top", async () => {
 		const snap = await snapshot()
 		const parsed = listRows(snap)
 		if (parsed.selected === null) {
@@ -168,16 +158,14 @@ describe("trace navigation after changing sort", () => {
 		expect(parsed.selected).toBe("opO")
 	})
 
-	it("after `s`, the visible order is `slowest` and selection stays on the same trace", async () => {
-		if (!canRun) return
+	tuiTest("after `s`, the visible order is `slowest` and selection stays on the same trace", async () => {
 		await press("s")
 		const { selected } = listRows(await snapshot())
 		// opO moves from recent #0 to slowest #11. Selection follows the trace.
 		expect(selected).toBe("opO")
 	})
 
-	it("j moves through the SORTED order (not raw data order)", async () => {
-		if (!canRun) return
+	tuiTest("j moves through the SORTED order (not raw data order)", async () => {
 		// Currently selected = opO at slowest index 11 (SLOWEST_ORDER[11] = "opO").
 		// Press j repeatedly and each step should land on the next sorted row.
 		const startIdx = SLOWEST_ORDER.indexOf("opO")
@@ -189,15 +177,13 @@ describe("trace navigation after changing sort", () => {
 		}
 	})
 
-	it("k moves backward through the sorted order", async () => {
-		if (!canRun) return
+	tuiTest("k moves backward through the sorted order", async () => {
 		// We are 3 rows past opO in SLOWEST_ORDER.
 		for (let i = 0; i < 3; i++) await press("k")
 		expect(listRows(await snapshot()).selected).toBe("opO")
 	})
 
-	it("G jumps to the bottom of the sorted list, gg to the top", async () => {
-		if (!canRun) return
+	tuiTest("G jumps to the bottom of the sorted list, gg to the top", async () => {
 		await press("G")
 		expect(listRows(await snapshot()).selected).toBe(SLOWEST_ORDER[SLOWEST_ORDER.length - 1]!)
 
@@ -205,8 +191,7 @@ describe("trace navigation after changing sort", () => {
 		expect(listRows(await snapshot()).selected).toBe(SLOWEST_ORDER[0]!)
 	})
 
-	it("switching sort back to 'recent' restores recency order and keeps selection on the same trace", async () => {
-		if (!canRun) return
+	tuiTest("switching sort back to 'recent' restores recency order and keeps selection on the same trace", async () => {
 		// Currently on SLOWEST_ORDER[0] = "opH". Press `s` twice: slowest → errors → recent.
 		await press("s")
 		await press("s")
@@ -214,8 +199,7 @@ describe("trace navigation after changing sort", () => {
 		expect(selected).toBe("opH")
 	})
 
-	it("scrolling: selecting a trace near the bottom brings it into view, and changing sort keeps it in view", async () => {
-		if (!canRun) return
+	tuiTest("scrolling: selecting a trace near the bottom brings it into view, and changing sort keeps it in view", async () => {
 		// Jump to the bottom of the recent list (opA), then change sort to slowest.
 		// opA is at slowest index 10 — well down the list. Selection must stay on opA
 		// AND the viewport must scroll to show it.
