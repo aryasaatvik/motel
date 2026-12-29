@@ -26,7 +26,7 @@ Start from a clean, current `dev` branch with GitHub CLI authentication:
 
 ```sh
 bun install --frozen-lockfile
-GH_TOKEN="$(gh auth token)" bun run version:packages
+GH_TOKEN="$(gh auth token)" bun run release:version
 ```
 
 Tegami consumes the pending changelog entries, updates `package.json` and `CHANGELOG.md`, writes its
@@ -41,6 +41,9 @@ dependencies and runs the release checks followed by Tegami:
 ```sh
 bun run release:check && bun run tegami ci
 ```
+
+`release:check` runs `bun run verify` and then `bun run package:check`, which installs the packed
+artifact into a temporary prefix and exercises its binaries.
 
 The normal release is the run caused by merging the version pull request: its `tegami ci` step
 publishes the version that pull request prepared. A run caused by another push executes the same

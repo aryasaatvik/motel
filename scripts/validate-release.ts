@@ -95,7 +95,7 @@ const assertPackageIdentity = (manifest: PackageManifest) => {
 try {
 	await mkdir(packDir)
 	await mkdir(prefixDir)
-	await run(["bun", "run", "web:build"], root)
+	await run(["bun", "run", "build:web"], root)
 	const packageJson = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")) as PackageManifest
 	assertPackageIdentity(packageJson)
 

@@ -27,14 +27,8 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Typecheck web
-        run: bun run web:typecheck
-
-      - name: Test
-        run: bun run test
+      - name: Verify
+        run: bun run verify
 
       - name: Build web
-        run: bun run web:build
+        run: bun run build:web
