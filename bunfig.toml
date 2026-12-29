@@ -1,0 +1,4 @@
+[install]
+# Keep TypeScript and the Effect language service inside this checkout. Bun's shared store can hold a
+# TypeScript that another project patched, and the Effect diagnostics cannot resolve it from there.
+globalStore = false
